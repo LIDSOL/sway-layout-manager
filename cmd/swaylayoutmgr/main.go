@@ -4,6 +4,8 @@ import (
 	_ "embed"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 	"github.com/lidsol/sway-layout-manager/internal/config"
 	"github.com/lidsol/sway-layout-manager/internal/layout"
@@ -16,8 +18,14 @@ const version = "0.1.0-dev"
 //go:embed help.txt
 var helpText string
 
+// command-line flags
+type CommandFlags struct {
+	SkipWorkspaces []string
+}
+
 func main() {
 	if len(os.Args) < 2 {
+		fmt.Fprintf(os.Stderr, "Error: No command specified\n\n")
 		printUsage()
 		os.Exit(1)
 	}
@@ -38,29 +46,89 @@ func main() {
 	parser := layout.NewParser(swayClient)
 	manager := preset.NewManager(cfg)
 
+	// parse flags and command
+	flags, command, args := parseFlags(os.Args[1:])
+
 	// command parser
-	command := os.Args[1]
 	switch command {
 	case "save":
-		handleSave(parser, manager, os.Args[2:])
+		handleSave(parser, manager, flags, args)
 	case "load":
-		handleLoad(manager, swayClient, os.Args[2:])
+		handleLoad(manager, swayClient, flags, args)
 	case "list":
 		handleList(manager)
 	case "delete":
-		handleDelete(manager, os.Args[2:])
-	case "--version", "-v":
-		fmt.Printf("sway-layout-manager %s\n", version)
-	case "--help", "-h":
+		handleDelete(manager, args)
+	case "":
+		// no command provided
+		fmt.Fprintf(os.Stderr, "Error: No command specified\n\n")
 		printUsage()
+		os.Exit(1)
 	default:
-		fmt.Fprintf(os.Stderr, "Error: Unknown command '%s'\n\n", command)
-		printUsage()
+		fmt.Fprintf(os.Stderr, "Error: Unknown command '%s'\n", command)
+		fmt.Fprintf(os.Stderr, "Run 'swaylayoutmgr --help' to see available commands.\n")
 		os.Exit(1)
 	}
 }
 
-func handleSave(parser *layout.Parser, manager *preset.Manager, args []string) {
+// parseFlags parses command-line flags and returns flags, command, and remaining args
+func parseFlags(args []string) (*CommandFlags, string, []string) {
+	flags := &CommandFlags{}
+	var command string
+	var remainingArgs []string
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+
+		// check for flags
+		if strings.HasPrefix(arg, "--") || strings.HasPrefix(arg, "-") {
+			// handle --flag=value format
+			if strings.Contains(arg, "=") {
+				parts := strings.SplitN(arg, "=", 2)
+				flagName := parts[0]
+				flagValue := parts[1]
+
+				switch flagName {
+				case "--skip-workspace":
+					// split by comma and trim whitespace
+					identifiers := strings.Split(flagValue, ",")
+					for _, id := range identifiers {
+						id = strings.TrimSpace(id)
+						if id != "" {
+							flags.SkipWorkspaces = append(flags.SkipWorkspaces, id)
+						}
+					}
+				default:
+					fmt.Fprintf(os.Stderr, "Error: Unknown flag '%s'\n", flagName)
+					os.Exit(1)
+				}
+			} else {
+				// handle standalone flags (--help, -h, --version, -v)
+				switch arg {
+				case "--help", "-h":
+					printUsage()
+					os.Exit(0)
+				case "--version", "-v":
+					fmt.Printf("sway-layout-manager %s\n", version)
+					os.Exit(0)
+				default:
+					fmt.Fprintf(os.Stderr, "Error: Flag '%s' requires a value (use --flag=value format)\n", arg)
+					os.Exit(1)
+				}
+			}
+		} else if command == "" {
+			// first non-flag argument is the command
+			command = arg
+		} else {
+			// remaining arguments
+			remainingArgs = append(remainingArgs, arg)
+		}
+	}
+
+	return flags, command, remainingArgs
+}
+
+func handleSave(parser *layout.Parser, manager *preset.Manager, flags *CommandFlags, args []string) {
 	var name string
 	if len(args) > 0 {
 		name = args[0]
@@ -72,7 +140,7 @@ func handleSave(parser *layout.Parser, manager *preset.Manager, args []string) {
 	// check if preset already exists
 	if manager.Exists(name) {
 		fmt.Fprintf(os.Stderr, "Error: Preset '%s' already exists\n", name)
-		fmt.Fprintf(os.Stderr, "Use a different name or delete the existing preset first.\n")
+		fmt.Fprintf(os.Stderr, "Use a different name or delete it first with: swaylayoutmgr delete %s\n", name)
 		os.Exit(1)
 	}
 
@@ -83,6 +151,22 @@ func handleSave(parser *layout.Parser, manager *preset.Manager, args []string) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: Failed to capture layout: %v\n", err)
 		os.Exit(1)
+	}
+
+	// filter specific workspaces if flag is set
+	if len(flags.SkipWorkspaces) > 0 {
+		// validate workspace identifiers exist
+		if err := validateWorkspaceIdentifiers(preset.Workspaces, flags.SkipWorkspaces); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+
+		originalCount := len(preset.Workspaces)
+		preset.Workspaces = layout.FilterSkipWorkspaces(preset.Workspaces, flags.SkipWorkspaces)
+		skipped := originalCount - len(preset.Workspaces)
+		if skipped > 0 {
+			fmt.Printf("Skipped %d specified workspace(s)\n", skipped)
+		}
 	}
 
 	// saves the preset
@@ -103,10 +187,11 @@ func handleSave(parser *layout.Parser, manager *preset.Manager, args []string) {
 	fmt.Printf("- Containers: %d\n", totalContainers)
 }
 
-func handleLoad(manager *preset.Manager, swayClient *sway.Client, args []string) {
+func handleLoad(manager *preset.Manager, swayClient *sway.Client, flags *CommandFlags, args []string) {
 	if len(args) == 0 {
-		fmt.Fprintf(os.Stderr, "Error: Please specify a preset name to load\n")
-		fmt.Fprintf(os.Stderr, "Usage: sway-layout-manager load <name>\n")
+		fmt.Fprintf(os.Stderr, "Error: Missing preset name\n")
+		fmt.Fprintf(os.Stderr, "Usage: swaylayoutmgr load <name>\n")
+		fmt.Fprintf(os.Stderr, "\nRun 'swaylayoutmgr list' to see available presets.\n")
 		os.Exit(1)
 	}
 	name := args[0]
@@ -114,6 +199,7 @@ func handleLoad(manager *preset.Manager, swayClient *sway.Client, args []string)
 	// check if preset exists
 	if !manager.Exists(name) {
 		fmt.Fprintf(os.Stderr, "Error: Preset '%s' not found\n", name)
+		fmt.Fprintf(os.Stderr, "Run 'swaylayoutmgr list' to see available presets.\n")
 		os.Exit(1)
 	}
 
@@ -122,6 +208,22 @@ func handleLoad(manager *preset.Manager, swayClient *sway.Client, args []string)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: Failed to load preset: %v\n", err)
 		os.Exit(1)
+	}
+
+	// filter specific workspaces if flag is set
+	if len(flags.SkipWorkspaces) > 0 {
+		// validate workspace identifiers exist
+		if err := validateWorkspaceIdentifiers(preset.Workspaces, flags.SkipWorkspaces); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+
+		originalCount := len(preset.Workspaces)
+		preset.Workspaces = layout.FilterSkipWorkspaces(preset.Workspaces, flags.SkipWorkspaces)
+		skipped := originalCount - len(preset.Workspaces)
+		if skipped > 0 {
+			fmt.Printf("Skipping %d specified workspace(s)\n", skipped)
+		}
 	}
 
 	fmt.Printf("Restoring layout '%s'...\n", name)
@@ -161,7 +263,7 @@ func handleList(manager *preset.Manager) {
 
 	if len(metadata) == 0 {
 		fmt.Println("No saved layout presets found.")
-		fmt.Println("Use 'sway-layout-manager save [name]' to save your current layout.")
+		fmt.Println("Use 'swaylayoutmgr save [name]' to save your current layout.")
 		return
 	}
 
@@ -178,8 +280,9 @@ func handleList(manager *preset.Manager) {
 
 func handleDelete(manager *preset.Manager, args []string) {
 	if len(args) == 0 {
-		fmt.Fprintf(os.Stderr, "Error: Please specify a preset name to delete\n")
-		fmt.Fprintf(os.Stderr, "Usage: sway-layout-manager delete <name>\n")
+		fmt.Fprintf(os.Stderr, "Error: Missing preset name\n")
+		fmt.Fprintf(os.Stderr, "Usage: swaylayoutmgr delete <name>\n")
+		fmt.Fprintf(os.Stderr, "\nRun 'swaylayoutmgr list' to see available presets.\n")
 		os.Exit(1)
 	}
 	name := args[0]
@@ -187,6 +290,7 @@ func handleDelete(manager *preset.Manager, args []string) {
 	// check if preset exists
 	if !manager.Exists(name) {
 		fmt.Fprintf(os.Stderr, "Error: Preset '%s' not found\n", name)
+		fmt.Fprintf(os.Stderr, "Run 'swaylayoutmgr list' to see available presets.\n")
 		os.Exit(1)
 	}
 
@@ -197,6 +301,43 @@ func handleDelete(manager *preset.Manager, args []string) {
 	}
 
 	fmt.Printf("Successfully deleted preset '%s'\n", name)
+}
+
+// validateWorkspaceIdentifiers checks if all workspace identifiers exist in the workspace list
+func validateWorkspaceIdentifiers(workspaces []layout.WorkspaceLayout, identifiers []string) error {
+	var notFound []string
+
+	for _, identifier := range identifiers {
+		found := false
+
+		// check if identifier is a workspace number
+		if num, err := strconv.Atoi(identifier); err == nil {
+			for _, ws := range workspaces {
+				if ws.Num == num {
+					found = true
+					break
+				}
+			}
+		} else {
+			// check if identifier is a workspace name
+			for _, ws := range workspaces {
+				if ws.Name == identifier {
+					found = true
+					break
+				}
+			}
+		}
+
+		if !found {
+			notFound = append(notFound, identifier)
+		}
+	}
+
+	if len(notFound) > 0 {
+		return fmt.Errorf("workspace(s) not found: %s", strings.Join(notFound, ", "))
+	}
+
+	return nil
 }
 
 func printUsage() {
